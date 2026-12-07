@@ -1,231 +1,198 @@
-// Senja Cup — boot, game loop, DOM scoreboard/log/banners and ?shot= presets.
-// The match logic lives in world.js and its modules; this file only wires it
-// to the screen. ?shot=start|play|goal|end freezes a real game state for
-// screenshots (the cover must show pitch, two goals, two teams, ball,
-// scoreboard + clock, and a match that can end).
-import { VIEW, TEAMS, COMMENTARY } from './config.js';
-import { createMatch, formatClock } from './match.js';
-import { step, passToPoint } from './world.js';
+// Senja Cup — Kampung Football: the boot. Wires the canvas, the DOM
+// overlays (scoreboard, clock, stamina, commentary, help pill, banner,
+// mute) and the match loop together, and provides the ?shot= presets the
+// screenshots are taken from: start, play, goal and end are real frozen
+// game states, not mock-ups.
+
+import { VIEW, MATCH_SECONDS, GOAL_CELEBRATE } from './config.js';
+import { createMatch, placeForKickoff, formatClock, endMatch, winnerText } from './match.js';
+import { step } from './world.js';
 import { draw } from './render.js';
+import { buildCrowd, stepConfetti } from './crowd.js';
 import { SoundBank } from './audio.js';
-import { createInput } from './input.js';
+import { Input } from './input.js';
+import { scoreGoal } from './scoring.js';
+import { staminaBar } from './stamina.js';
 
-const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
-const stage = document.getElementById('stage');
-const scoreHome = document.getElementById('score-home');
-const scoreAway = document.getElementById('score-away');
-const clockEl = document.getElementById('clock');
-const staminaFill = document.getElementById('stamina-fill');
-const staminaWrap = document.getElementById('stamina');
-const logEl = document.getElementById('log');
-const bannerEl = document.getElementById('banner');
-const bannerTitle = document.getElementById('banner-title');
-const bannerSub = document.getElementById('banner-sub');
-const muteBtn = document.getElementById('mute');
+const $ = (id) => document.getElementById(id);
 
-const sound = new SoundBank();
-let state = createMatch();
-let frozen = false;
-let frozenT = 600; // fixed crowd phase for screenshots
-
-const params = new URLSearchParams(location.search);
-const shot = params.get('shot');
-
-function applyShot(name) {
-  frozen = true;
-  if (name === 'start') {
-    state = createMatch();
-    state.ball.carrier.controlled = true;
-    return;
-  }
-  if (name === 'play') {
-    state = createMatch();
-    state.phase = 'play';
-    state.phaseT = 0;
-    state.clock = 72;
-    state.score.home = 1;
-    state.score.away = 0;
-    state.log.unshift('Umpan terobosan! Elang Jingga menyerang dari sayap kanan.');
-    state.log = state.log.slice(0, 5);
-    // Ball mid-pass, travelling to the home forward; players spread upfield.
-    const fw = state.players.find((p) => p.team === 'home' && p.role === 'FW');
-    fw.x = 880;
-    fw.y = 330;
-    fw.controlled = true;
-    fw.stamina = 78;
-    const mf = state.players.find((p) => p.team === 'home' && p.role === 'MF' && p.y < 400);
-    mf.x = 640;
-    mf.y = 380;
-    const opp = state.players.find((p) => p.team === 'away' && p.role === 'DF');
-    opp.x = 960;
-    opp.y = 360;
-    const gk = state.players.find((p) => p.team === 'away' && p.role === 'GK');
-    gk.x = 1140;
-    gk.y = 390;
-    state.ball.carrier = null;
-    state.ball.receiver = fw;
-    state.ball.x = 740;
-    state.ball.y = 356;
-    state.ball.z = 0;
-    state.ball.vx = 320;
-    state.ball.vy = -70;
-    state.ball.lastTouch = 'home';
-    state.crowd = 0.55;
-    return;
-  }
-  if (name === 'goal') {
-    state = createMatch();
-    state.phase = 'celebrate';
-    state.phaseT = 1.1;
-    state.clock = 34;
-    state.score.home = 2;
-    state.score.away = 0;
-    state.scorer = 'home';
-    state.crowd = 1;
-    state.ball.x = 1160;
-    state.ball.y = 400;
-    state.ball.z = 0;
-    state.ball.carrier = null;
-    state.log.unshift(COMMENTARY.goalHome);
-    state.log = state.log.slice(0, 5);
-    const fw = state.players.find((p) => p.team === 'home' && p.role === 'FW');
-    fw.x = 1020;
-    fw.y = 380;
-    fw.controlled = true;
-    fw.stamina = 62;
-    const mf = state.players.find((p) => p.team === 'home' && p.role === 'MF' && p.y < 400);
-    mf.x = 900;
-    mf.y = 300;
-    return;
-  }
-  if (name === 'end') {
-    state = createMatch();
-    state.phase = 'ended';
-    state.phaseT = 0;
-    state.clock = 0;
-    state.score.home = 3;
-    state.score.away = 1;
-    state.winner = 'home';
-    state.crowd = 0.85;
-    state.log.unshift(COMMENTARY.fullTimeHome);
-    state.log = state.log.slice(0, 5);
-    const fw = state.players.find((p) => p.team === 'home' && p.role === 'FW');
-    fw.x = 760;
-    fw.y = 360;
-    return;
-  }
+function buildStage() {
+  const canvas = $('game');
+  canvas.width = VIEW.width;
+  canvas.height = VIEW.height;
+  return canvas.getContext('2d');
 }
 
-function restart() {
-  state = createMatch();
-  syncDom();
+// Fit the 1280x800 stage into the browser window, keeping its aspect.
+function fitStage() {
+  const stage = $('stage');
+  const scale = Math.min(window.innerWidth / VIEW.width, window.innerHeight / VIEW.height);
+  stage.style.transform = `scale(${scale})`;
 }
 
-function toggleMute() {
-  sound.ensure();
-  sound.setMuted(!sound.muted);
-  muteBtn.textContent = sound.muted ? '🔇 Suara: Mati' : '🔊 Suara: Hidup';
-  muteBtn.setAttribute('aria-pressed', String(sound.muted));
-}
+export function boot() {
+  const ctx = buildStage();
+  const crowd = buildCrowd();
+  const sound = new SoundBank();
+  const input = new Input();
+  input.attach($('game'));
+  let match = createMatch();
 
-function syncDom() {
-  scoreHome.textContent = String(state.score.home);
-  scoreAway.textContent = String(state.score.away);
-  clockEl.textContent = formatClock(state.clock);
-  const controlled = state.players.find((p) => p.controlled);
-  if (controlled) {
-    staminaWrap.style.visibility = 'visible';
-    staminaFill.style.width = `${Math.round(controlled.stamina)}%`;
-    staminaFill.style.background =
-      controlled.stamina < 15 ? '#ef4444' : controlled.stamina < 40 ? '#facc15' : '#4ade80';
-  } else {
-    staminaWrap.style.visibility = 'hidden';
-  }
-  const lines = state.log.slice(0, 4);
-  logEl.innerHTML = lines.map((l) => `<div>${escapeHtml(l)}</div>`).join('');
+  const game = {
+    restart() {
+      match = createMatch();
+      syncDom(match, sound);
+    },
+    get match() {
+      return match;
+    },
+  };
+  window.game = game;
 
-  if (state.phase === 'celebrate' && state.scorer) {
-    const team = TEAMS[state.scorer];
-    bannerEl.className = 'banner panel show goal';
-    bannerTitle.textContent = 'GOOOL!';
-    bannerSub.textContent = `${team.name} mencetak gol! Skor ${state.score.home} – ${state.score.away}`;
-  } else if (state.phase === 'ended') {
-    bannerEl.className = 'banner panel show fulltime';
-    bannerTitle.textContent = 'FULL TIME';
-    if (state.winner === 'draw') {
-      bannerSub.textContent = `Imbang ${state.score.home} – ${state.score.away}. Tekan R untuk main lagi.`;
-    } else {
-      const team = TEAMS[state.winner];
-      bannerSub.textContent = `${team.name} menang ${state.score.home} – ${state.score.away}! Tekan R untuk main lagi.`;
-    }
-  } else {
-    bannerEl.className = 'banner panel';
-  }
-}
-
-function escapeHtml(s) {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
-function drainEvents() {
-  for (const e of state.events) {
-    if (e === 'pass') sound.pass();
-    else if (e === 'kick') sound.kick(1);
-    else if (e === 'bounce') sound.bounce();
-    else if (e === 'steal') sound.steal();
-    else if (e === 'goal') sound.goalCheer();
-    else if (e === 'fulltime') sound.whistle(true);
-  }
-  state.events.length = 0;
-}
-
-function resize() {
-  const scale = Math.min(window.innerWidth / VIEW.w, window.innerHeight / VIEW.h);
-  stage.style.transform = `translate(-50%, -50%) scale(${scale})`;
-}
-
-window.addEventListener('resize', resize);
-resize();
-
-const { input } = createInput(stage, {
-  onMute: toggleMute,
-  onRestart: restart,
-  onAdvance: () => {},
-  onPitchClick: (x, y) => {
+  input.onKey = (code) => {
     sound.ensure();
-    passToPoint(state, x, y);
-  },
-});
-muteBtn.addEventListener('click', toggleMute);
-canvas.addEventListener('pointerdown', () => sound.ensure());
+    if (code === 'KeyM') {
+      const muted = sound.toggleMute();
+      $('mute').textContent = muted ? '🔇 Suara: Mati' : '🔊 Suara: Hidup';
+    }
+    if (code === 'KeyR') game.restart();
+  };
+  $('mute').addEventListener('click', () => {
+    sound.ensure();
+    const muted = sound.toggleMute();
+    $('mute').textContent = muted ? '🔇 Suara: Mati' : '🔊 Suara: Hidup';
+  });
 
-if (shot) applyShot(shot);
+  applyShotPreset(match, new URLSearchParams(window.location.search).get('shot'));
+  syncDom(match, sound);
+  fitStage();
+  window.addEventListener('resize', fitStage);
 
-let last = performance.now();
-function frame(now) {
-  const dt = Math.min((now - last) / 1000, 1 / 20);
-  last = now;
-  if (!frozen) {
-    step(state, input, dt);
-    drainEvents();
-    draw(ctx, state, now, dt);
-  } else {
-    draw(ctx, state, frozenT, 0);
+  let last = performance.now();
+  let lastGoalScore = match.score[0] + match.score[1];
+  let lastPhase = match.phase;
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    // Feed the live input into the match each frame.
+    match.input.moveX = input.moveX;
+    match.input.moveY = input.moveY;
+    match.input.sprint = input.sprint;
+    if (input.click) {
+      match.input.click = input.click;
+      input.click = null;
+    }
+    const actions = input.consumeActions();
+    match.input.pass = actions.pass;
+    match.input.shoot = actions.shoot;
+    const frozen = new URLSearchParams(window.location.search).has('shot');
+    if (!frozen) step(match, dt);
+    // Sounds on the moments that matter.
+    const goals = match.score[0] + match.score[1];
+    if (goals > lastGoalScore) sound.cheer();
+    lastGoalScore = goals;
+    if (match.phase === 'end' && lastPhase !== 'end') sound.whistle(2);
+    if (match.phase === 'play' && lastPhase === 'kickoff') sound.whistle(1);
+    lastPhase = match.phase;
+    draw(ctx, match, crowd);
+    syncDom(match, sound);
+    requestAnimationFrame(frame);
   }
-  syncDom();
   requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
 
-// Exposed for play-testing and screenshots.
-window.game = {
-  get state() {
-    return state;
-  },
-  input,
-  restart,
-  step: (dt) => step(state, input, dt),
-};
+// Keep every DOM overlay in step with the match. The banner keeps its
+// .panel class: dropping it would lose its absolute positioning.
+function syncDom(match, sound) {
+  $('homeScore').textContent = match.score[0];
+  $('awayScore').textContent = match.score[1];
+  $('clock').textContent = formatClock(match.clock);
+  const bar = staminaBar(match.controlled || match.players[0]);
+  $('staminaFill').style.width = `${Math.round(bar.frac * 100)}%`;
+  $('staminaFill').style.background = bar.colour;
+  $('staminaLabel').textContent = bar.tired ? 'STAMINA — LELAH!' : 'STAMINA — PEMAINMU';
+  const log = $('log');
+  const text = match.log.slice(-4).join('\n');
+  if (log.textContent !== text) log.textContent = text;
+  const banner = $('banner');
+  if (match.phase === 'goal') {
+    banner.className = 'banner panel show goal';
+    banner.textContent = match.goalScorer === 'home' ? 'GOOOL! ELANG!' : 'GOOOL! BANTENG!';
+  } else if (match.phase === 'end') {
+    banner.className = 'banner panel show fulltime';
+    banner.textContent = `FULL TIME — ${winnerText(match)}`;
+  } else {
+    banner.className = 'banner panel';
+    banner.textContent = '';
+  }
+  void sound;
+}
 
-syncDom();
+// The four screenshot presets: real states of a real match, frozen in
+// place so the screenshot is stable. start: kickoff, 0-0, 02:00. play:
+// 1-0, 01:12, the ball mid-pass to the forward. goal: celebrating 2-0 at
+// 00:34 with the banner and confetti up. end: full time, 3-1, 00:00.
+function applyShotPreset(match, shot) {
+  if (!shot) return;
+  if (shot === 'start') {
+    placeForKickoff(match, 'home');
+    return;
+  }
+  if (shot === 'play') {
+    match.phase = 'play';
+    match.phaseT = 0;
+    match.clock = 72;
+    match.score = [1, 0];
+    const fw = match.players.find((p) => p.team === 'home' && p.role === 'FW');
+    const mf = match.players.find((p) => p.team === 'home' && p.role === 'MF');
+    fw.x = 880;
+    fw.y = 400;
+    fw.stamina = 78;
+    mf.x = 700;
+    mf.y = 430;
+    match.ball.carrier = null;
+    match.ball.x = 790;
+    match.ball.y = 415;
+    match.ball.z = 0;
+    match.ball.vx = 390;
+    match.ball.vy = -15;
+    match.ball.passTarget = fw;
+    match.ball.lastTouch = mf;
+    match.controlled = fw;
+    for (const p of match.players) p.controlled = false;
+    fw.controlled = true;
+    match.log.push('Elang memimpin 1-0 — umpan terobosan ke penyerang!');
+    return;
+  }
+  if (shot === 'goal') {
+    match.phase = 'play';
+    match.phaseT = 0;
+    match.clock = 34;
+    match.score = [1, 0];
+    const fw = match.players.find((p) => p.team === 'home' && p.role === 'FW');
+    fw.x = 1080;
+    fw.y = 400;
+    fw.stamina = 62;
+    match.ball.carrier = fw;
+    match.ball.x = 1096;
+    match.ball.y = 400;
+    match.controlled = fw;
+    for (const p of match.players) p.controlled = false;
+    fw.controlled = true;
+    scoreGoal(match, 'home');
+    // Let the confetti burst spread for ~0.4s: the goal shot is a frozen
+    // frame, so pieces spawned at one point would otherwise stack into a
+    // single dot instead of a visible burst over the net.
+    for (let i = 0; i < 24; i++) stepConfetti(match.confetti, 1 / 60);
+    return;
+  }
+  if (shot === 'end') {
+    match.phase = 'play';
+    match.phaseT = 0;
+    match.clock = 1;
+    match.score = [3, 1];
+    endMatch(match);
+  }
+}
+
+document.addEventListener('DOMContentLoaded', boot);

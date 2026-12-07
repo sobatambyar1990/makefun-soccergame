@@ -1,257 +1,251 @@
-// Senja Cup — the match engine: one step() per frame, wiring the modules
-// together. Phases: kickoff (0.9s freeze) → play (clock counts down) →
-// celebrate (2.6s after a goal, then the other team's kickoff) → ended.
-// Pure logic: no DOM, no canvas, no sound here, so Node can import it and
-// play-test a whole match headlessly. main.js wires it to the screen.
-import { PITCH, GOAL, BALL_R, MATCH_SECONDS, CELEBRATE_SECONDS, KICKOFF_FREEZE, TUNING } from './config.js';
-import { CX, CY, createMatch, giveKickoff, endMatch, formationSpot, formatClock } from './match.js';
-import { passBall, playerPass, passToPoint } from './passing.js';
-import { playerShoot } from './shooting.js';
-import { applySprint, speedMultiplier, recoverStamina } from './stamina.js';
-import { checkGoalLine, scoreGoal } from './scoring.js';
-import { stepAI, moveToward } from './ai.js';
+// Senja Cup — Kampung Football: the world step. One step() call advances
+// the whole match by dt seconds: the clock, the celebration timer, the
+// human's controlled player, the AI, the ball, tackles, loose-ball pickups
+// and goals. Pure logic — no DOM, no canvas — so the play-test harness can
+// run a full match headlessly in Node.
 
-export { createMatch, formatClock, playerPass, playerShoot, passToPoint };
+import { PITCH, TUNING } from './config.js';
+import { stepClock, placeForKickoff, trimLog, isOver, endMatch } from './match.js';
+import { stepStamina, staminaSpeedFactor } from './stamina.js';
+import { playerPass, passToPoint, stepPassReceive, receiveBall, bounceBallOffWalls } from './passing.js';
+import { playerShoot, stepBallFlight, ballTrailPoints } from './shooting.js';
+import { checkGoal, scoreGoal, goalCelebrationLength } from './scoring.js';
+import { stepAI } from './ai.js';
+import { stepConfetti } from './crowd.js';
 
-export function carrierOf(state) {
-  return state.ball.carrier;
+function dist(ax, ay, bx, by) {
+  return Math.hypot(bx - ax, by - ay);
 }
 
-function clampToPitch(p) {
-  p.x = Math.max(PITCH.x + 14, Math.min(PITCH.x + PITCH.w - 14, p.x));
-  p.y = Math.max(PITCH.y + 14, Math.min(PITCH.y + PITCH.h - 14, p.y));
-}
-
-function nearestOutfield(state, teamKey, x, y) {
+// Who should the human control? The ball carrier when our team has it,
+// otherwise the nearest home outfield player to the ball.
+export function pickControlled(match) {
+  const ball = match.ball;
+  if (ball.carrier && ball.carrier.team === 'home') return ball.carrier;
   let best = null;
   let bestD = Infinity;
-  for (const p of state.players) {
-    if (p.team !== teamKey || p.role === 'GK') continue;
-    const d = (p.x - x) ** 2 + (p.y - y) ** 2;
+  for (const p of match.players) {
+    if (p.team !== 'home' || p.role === 'GK') continue;
+    const d = dist(p.x, p.y, ball.x, ball.y);
     if (d < bestD) {
       bestD = d;
       best = p;
     }
   }
-  return best;
+  return best || match.players.find((p) => p.team === 'home' && p.role === 'FW');
 }
 
-// A defender within reach steals the ball (with a short cooldown so one
-// touch cannot ping-pong the ball between two players).
-function trySteal(state, dt) {
-  const carrier = state.ball.carrier;
+export function setControlled(match, player) {
+  for (const p of match.players) p.controlled = false;
+  if (player) {
+    player.controlled = true;
+    match.controlled = player;
+  }
+}
+
+// Drive the controlled player with the human's input: move, sprint, pass,
+// shoot. Sprinting drains stamina; a tired player is slower.
+export function stepControlled(match, dt) {
+  const player = match.controlled;
+  if (!player) return;
+  const input = match.input;
+  const moving = input.moveX !== 0 || input.moveY !== 0;
+  const sprinting = input.sprint && moving && player.stamina > 0;
+  stepStamina(player, sprinting, moving, dt);
+  const top =
+    TUNING.playerSpeed *
+    (sprinting ? TUNING.sprintSpeed / TUNING.playerSpeed : 1) *
+    staminaSpeedFactor(player);
+  if (moving) {
+    const wantX = input.moveX * top;
+    const wantY = input.moveY * top;
+    player.vx += (wantX - player.vx) * Math.min(1, (TUNING.accel * dt) / top);
+    player.vy += (wantY - player.vy) * Math.min(1, (TUNING.accel * dt) / top);
+  } else {
+    player.vx *= Math.max(0, 1 - 8 * dt);
+    player.vy *= Math.max(0, 1 - 8 * dt);
+  }
+  player.x += player.vx * dt;
+  player.y += player.vy * dt;
+  clampToPitch(player);
+}
+
+// Keep a player inside the pitch (keepers may step a little behind their
+// line into the net when they dive).
+export function clampToPitch(player) {
+  const m = TUNING.playerRadius;
+  player.x = Math.max(PITCH.x - 8 + m, Math.min(PITCH.x + PITCH.w + 8 - m, player.x));
+  player.y = Math.max(PITCH.y + m, Math.min(PITCH.y + PITCH.h - m, player.y));
+}
+
+// A defender close enough to the carrier steals the ball: the carrier
+// loses it, the tackler takes it, and the tackler cannot tackle again for
+// a short cooldown.
+export function stepTackles(match, dt) {
+  const ball = match.ball;
+  if (!ball.carrier || match.phase !== 'play') return;
+  const carrier = ball.carrier;
+  for (const p of match.players) {
+    if (p.team === carrier.team || p === carrier) continue;
+    p.tackleCd = Math.max(0, p.tackleCd - dt);
+    if (p.tackleCd > 0) continue;
+    if (dist(p.x, p.y, carrier.x, carrier.y) < TUNING.tackleRange) {
+      ball.carrier = p;
+      p.tackleCd = TUNING.tackleCooldown;
+      match.log.push(`${p.team === 'home' ? 'Elang' : 'Banteng'} ${p.role} merebut bola!`);
+      return;
+    }
+  }
+}
+
+// A loose ball is won by whoever reaches it first: the nearest player
+// inside the pickup radius takes possession.
+export function stepLooseBall(match) {
+  const ball = match.ball;
+  if (ball.carrier || match.phase !== 'play') return;
+  if (ball.z > 30) return; // too high to trap
+  if (ball.noPickup > 0) return; // just struck: let it travel first
+  let best = null;
+  let bestD = Infinity;
+  for (const p of match.players) {
+    if (p.dive) continue;
+    const d = dist(p.x, p.y, ball.x, ball.y);
+    if (d < bestD) {
+      bestD = d;
+      best = p;
+    }
+  }
+  if (best && bestD < TUNING.pickupRange) {
+    receiveBall(match, best);
+    match.log.push(`${best.team === 'home' ? 'Elang' : 'Banteng'} ${best.role} menguasai bola.`);
+  }
+}
+
+// The carrier dribbles: the ball sits a step ahead of them, in the
+// direction they are moving (or facing, when still).
+export function stepDribble(match) {
+  const ball = match.ball;
+  const carrier = ball.carrier;
   if (!carrier) return;
-  state.stealCd -= dt;
-  if (state.stealCd > 0) return;
-  for (const p of state.players) {
-    if (p.team === carrier.team) continue;
-    const d = Math.hypot(p.x - carrier.x, p.y - carrier.y);
-    if (d < TUNING.stealRadius) {
-      state.ball.carrier = p;
-      state.ball.receiver = null;
-      state.ball.lastTouch = p.team;
-      state.stealCd = TUNING.stealCooldown;
-      state.events.push('steal');
-      return;
-    }
-  }
-}
-
-// The ball: dribbled ahead of its carrier, or flying free with gravity,
-// friction, walls, goal-line checks, and pickups by the first player to it.
-function stepBall(state, dt) {
-  const b = state.ball;
-  if (b.carrier) {
-    b.x = b.carrier.x + b.carrier.faceX * TUNING.dribbleAhead;
-    b.y = b.carrier.y + b.carrier.faceY * TUNING.dribbleAhead;
-    b.z = 0;
-    b.vx = 0;
-    b.vy = 0;
-    b.vz = 0;
-    return;
-  }
-  b.x += b.vx * dt;
-  b.y += b.vy * dt;
-  b.z += b.vz * dt;
-  if (b.z > 0) {
-    b.vz -= TUNING.gravity * dt;
+  let dx = carrier.vx;
+  let dy = carrier.vy;
+  const len = Math.hypot(dx, dy);
+  if (len < 10) {
+    dx = carrier.team === 'home' ? 1 : -1;
+    dy = 0;
   } else {
-    if (b.vz < -90) state.events.push('bounce');
-    b.z = 0;
-    b.vz = 0;
+    dx /= len;
+    dy /= len;
   }
-  const keep = Math.pow(TUNING.ballFriction, dt);
-  b.vx *= keep;
-  b.vy *= keep;
-  if (Math.hypot(b.vx, b.vy) < TUNING.ballStop) {
-    b.vx = 0;
-    b.vy = 0;
-  }
+  ball.x = carrier.x + dx * TUNING.dribbleOffset;
+  ball.y = carrier.y + dy * TUNING.dribbleOffset;
+  ball.z = 0;
+  ball.vx = 0;
+  ball.vy = 0;
+  ball.vz = 0;
+}
 
-  // Goal? The line check lives in scoring.js.
-  const scorer = checkGoalLine(state);
-  if (scorer) {
-    scoreGoal(state, scorer);
-    return;
-  }
-
-  // Walls: touchlines bounce; the goal lines bounce outside the mouth
-  // (or above the bar — the net takes a ball that is already inside).
-  const inMouth = Math.abs(b.y - CY) < GOAL.mouth / 2;
-  const underBar = b.z < GOAL.barZ;
-  const leftLine = PITCH.x;
-  const rightLine = PITCH.x + PITCH.w;
-  if (b.y - BALL_R < PITCH.y) { b.y = PITCH.y + BALL_R; b.vy = Math.abs(b.vy) * 0.7; }
-  if (b.y + BALL_R > PITCH.y + PITCH.h) { b.y = PITCH.y + PITCH.h - BALL_R; b.vy = -Math.abs(b.vy) * 0.7; }
-  if (b.x - BALL_R < leftLine - GOAL.depth) { b.x = leftLine - GOAL.depth + BALL_R; b.vx = Math.abs(b.vx) * 0.6; }
-  if (b.x + BALL_R > rightLine + GOAL.depth) { b.x = rightLine + GOAL.depth - BALL_R; b.vx = -Math.abs(b.vx) * 0.6; }
-  if (b.x - BALL_R < leftLine && !(inMouth && underBar)) { b.x = leftLine + BALL_R; b.vx = Math.abs(b.vx) * 0.6; }
-  if (b.x + BALL_R > rightLine && !(inMouth && underBar)) { b.x = rightLine - BALL_R; b.vx = -Math.abs(b.vx) * 0.6; }
-
-  // A loose ball is won by whoever reaches it first. Goalkeepers can catch
-  // a ball at chest height; outfield players trap it on the ground. A keeper
-  // who catches it punts it straight upfield — he never dribbles.
-  for (const p of state.players) {
-    const maxZ = p.role === 'GK' ? 70 : 26;
-    if (b.z > maxZ) continue; // a rising shot cannot be trapped
-    const d = Math.hypot(p.x - b.x, p.y - b.y);
-    const grab = TUNING.playerRadius + BALL_R + (p.role === 'GK' ? 6 : 2);
-    if (d < grab) {
-      if (p.role === 'GK') {
-        const mates = state.players.filter((q) => q.team === p.team && q.role !== 'GK');
-        const target = mates[Math.floor(Math.random() * mates.length)];
-        b.carrier = null;
-        b.receiver = target || null;
-        b.lastTouch = p.team;
-        if (target) {
-          const dx = target.x - b.x;
-          const dy = target.y - b.y;
-          const dist = Math.hypot(dx, dy) || 1;
-          b.vx = (dx / dist) * TUNING.passSpeed;
-          b.vy = (dy / dist) * TUNING.passSpeed;
-          b.vz = 90; // a lofted clearance
-          state.events.push('kick');
-        }
-        return;
-      }
-      b.carrier = p;
-      b.receiver = null;
-      b.lastTouch = p.team;
-      b.vx = 0;
-      b.vy = 0;
-      b.vz = 0;
-      return;
+// Click a team-mate to pass straight to them.
+function handleClickPass(match) {
+  const input = match.input;
+  if (!input.click) return;
+  const { x, y } = input.click;
+  input.click = null;
+  const ball = match.ball;
+  if (!ball.carrier || ball.carrier.team !== 'home') return;
+  let mate = null;
+  let bestD = Infinity;
+  for (const p of match.players) {
+    if (p.team !== 'home' || p === ball.carrier) continue;
+    const d = dist(p.x, p.y, x, y);
+    if (d < bestD) {
+      bestD = d;
+      mate = p;
     }
+  }
+  if (mate && bestD < 46) {
+    passToPoint(match, ball.carrier, mate.x, mate.y, mate);
   }
 }
 
-// The human's player: the ball carrier when home has the ball, otherwise
-// the nearest home outfield player to the ball.
-function stepControlled(state, dt, input) {
-  const carrier = state.ball.carrier;
-  let controlled;
-  if (carrier && carrier.team === 'home') controlled = carrier;
-  else controlled = nearestOutfield(state, 'home', state.ball.x, state.ball.y);
-  for (const p of state.players) p.controlled = p === controlled;
-  if (!controlled) return;
+// Control follows our ball carrier at once, but for a loose ball or an
+// opponent's ball it only switches when the new player is clearly closer:
+// without that hysteresis the ring flickers between two chasers.
+export function shouldSwitchControl(match, want) {
+  const cur = match.controlled;
+  if (!cur || want === cur) return want !== cur;
+  const ball = match.ball;
+  if (ball.carrier && ball.carrier.team === 'home') return true;
+  const dWant = dist(want.x, want.y, ball.x, ball.y);
+  const dCur = dist(cur.x, cur.y, ball.x, ball.y);
+  return dWant + 25 < dCur || dCur > 150;
+}
 
-  const sprinting = applySprint(state, controlled, input, dt);
-  const mult = speedMultiplier(controlled, sprinting);
+// Advance the whole match by dt seconds. Input edges (pass/shoot clicks)
+// are consumed here so a held key never fires twice.
+export function step(match, dt) {
+  dt = Math.min(dt, 0.05); // clamp huge frames so physics stays stable
+  stepConfetti(match.confetti, dt);
+  match.excitement = Math.max(0, match.excitement - TUNING.crowdExciteDecay * dt);
 
-  const mx = input.mx || 0;
-  const my = input.my || 0;
-  const mag = Math.hypot(mx, my);
-  if (mag > 0.01) {
-    const nx = mx / Math.max(1, mag);
-    const ny = my / Math.max(1, mag);
-    controlled.vx += nx * TUNING.accel * dt;
-    controlled.vy += ny * TUNING.accel * dt;
-    const sp = Math.hypot(controlled.vx, controlled.vy);
-    const cap = TUNING.maxSpeed * mult;
-    if (sp > cap) {
-      controlled.vx = (controlled.vx / sp) * cap;
-      controlled.vy = (controlled.vy / sp) * cap;
+  if (stepClock(match, dt)) return; // full time ends the step
+
+  if (match.phase === 'kickoff') return; // everyone holds still
+  if (match.phase === 'goal') {
+    if (match.phaseT >= goalCelebrationLength()) {
+      // The conceding team kicks off.
+      const conceding = match.goalScorer === 'home' ? 'away' : 'home';
+      match.log.push('Pertandingan dilanjutkan — kick-off untuk tim yang kebobolan.');
+      placeForKickoff(match, conceding);
     }
-    controlled.faceX = nx;
-    controlled.faceY = ny;
+    return;
+  }
+  if (match.phase !== 'play') return;
+
+  const input = match.input;
+  handleClickPass(match);
+
+  // Switch control to the right player, then drive them.
+  const want = pickControlled(match);
+  if (shouldSwitchControl(match, want)) setControlled(match, want);
+  stepControlled(match, dt);
+
+  // Everyone else recovers stamina too: fitness is not only the
+  // controlled player's problem.
+  for (const p of match.players) {
+    if (p !== match.controlled) stepStamina(p, false, true, dt);
+  }
+
+  // Pass / shoot edges from the human.
+  const carrier = match.ball.carrier;
+  if (carrier && carrier.team === 'home' && carrier === match.controlled) {
+    if (input.pass) playerPass(match, carrier);
+    if (input.shoot) playerShoot(match, carrier);
+  }
+  input.pass = false;
+  input.shoot = false;
+
+  stepAI(match, dt);
+
+  // Ball: dribble with its carrier, or fly / roll loose.
+  if (match.ball.noPickup > 0) match.ball.noPickup = Math.max(0, match.ball.noPickup - dt);
+  if (match.ball.carrier) {
+    stepDribble(match);
   } else {
-    controlled.vx *= Math.pow(0.02, dt);
-    controlled.vy *= Math.pow(0.02, dt);
+    stepBallFlight(match.ball, dt);
+    bounceBallOffWalls(match.ball);
+    stepPassReceive(match);
+    stepLooseBall(match);
   }
+  ballTrailPoints(match.ball, match.trail);
+
+  stepTackles(match, dt);
+
+  // A goal ends the play phase at once.
+  const scorer = checkGoal(match.ball);
+  if (scorer) scoreGoal(match, scorer);
+
+  trimLog(match);
 }
 
-export function step(state, input, dt) {
-  dt = Math.min(dt, 1 / 30);
-  state.crowd = Math.max(0.15, state.crowd - 0.22 * dt);
-
-  if (state.phase === 'kickoff') {
-    state.phaseT += dt;
-    // The kicker is already the controlled player during the freeze.
-    for (const p of state.players) p.controlled = p === state.ball.carrier;
-    if (state.phaseT >= KICKOFF_FREEZE) {
-      state.phase = 'play';
-      state.phaseT = 0;
-    }
-    return;
-  }
-
-  if (state.phase === 'celebrate') {
-    state.phaseT += dt;
-    // Players drift back toward their spots during the celebration.
-    for (const p of state.players) {
-      const spot = formationSpot(p, state.ball.x, state.ball.y);
-      moveToward(p, spot.x, spot.y, dt, TUNING.maxSpeed * 0.5);
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      clampToPitch(p);
-    }
-    if (state.phaseT >= CELEBRATE_SECONDS) {
-      const nextKicker = state.scorer === 'home' ? 'away' : 'home';
-      giveKickoff(state, nextKicker);
-      state.log.unshift(
-        state.scorer === 'home'
-          ? 'Banteng Biru memulai lagi dari tengah.'
-          : 'Elang Jingga memulai lagi dari tengah.',
-      );
-      state.log = state.log.slice(0, 5);
-      state.scorer = null;
-    }
-    return;
-  }
-
-  if (state.phase === 'ended') return;
-
-  // Play.
-  state.clock -= dt;
-  if (state.clock <= 0) {
-    endMatch(state);
-    return;
-  }
-
-  if (input.pass) {
-    playerPass(state, input);
-    input.pass = false;
-  }
-  if (input.shoot) {
-    playerShoot(state);
-    input.shoot = false;
-  }
-
-  stepControlled(state, dt, input);
-  stepAI(state, dt);
-  trySteal(state, dt);
-  recoverStamina(state, dt);
-
-  for (const p of state.players) {
-    p.x += p.vx * dt;
-    p.y += p.vy * dt;
-    clampToPitch(p);
-    // Outfield players never enter the goal mouths.
-    if (p.role !== 'GK') {
-      if (p.x < PITCH.x + 16) p.x = PITCH.x + 16;
-      if (p.x > PITCH.x + PITCH.w - 16) p.x = PITCH.x + PITCH.w - 16;
-    }
-  }
-
-  stepBall(state, dt);
-}
+export { isOver, endMatch };

@@ -1,141 +1,223 @@
-// Senja Cup — the AI: how the nine players the human does not control play.
-// Defenders press the carrier, the rest hold a shifted formation; the away
-// carrier dribbles at goal, shoots in range, and passes when a defender
-// closes in; goalkeepers hold the line, track the ball, and dive to where a
-// shot will cross — with a small error, so well-placed shots beat them.
-// Keepers never dribble: a keeper who ends up with the ball punts it at once.
-import { PITCH, GOAL, TEAMS, TUNING } from './config.js';
-import { CX, CY, formationSpot } from './match.js';
-import { passBall } from './passing.js';
-import { shootBall, goalX, ownGoalX } from './shooting.js';
+// Senja Cup — Kampung Football: the AI. Three jobs, one per situation:
+// press the ball carrier, hold a shifted formation when the ball is
+// elsewhere, and — for the away carrier — dribble at goal, shoot in range
+// or pass when a defender closes in. Keepers hold their line, track the
+// ball, and dive at the ball's predicted crossing point.
 
-function nearestOutfield(state, teamKey, x, y) {
+import { PITCH, PITCH_CX, PITCH_CY, GOAL, GOAL_TOP, GOAL_BOTTOM, TUNING } from './config.js';
+import { passToPoint } from './passing.js';
+import { shootAt, aimAtFarCorner } from './shooting.js';
+import { staminaSpeedFactor } from './stamina.js';
+
+function dist(ax, ay, bx, by) {
+  return Math.hypot(bx - ax, by - ay);
+}
+
+function nearest(players, x, y) {
   let best = null;
   let bestD = Infinity;
-  for (const p of state.players) {
-    if (p.team !== teamKey || p.role === 'GK') continue;
-    const d = (p.x - x) ** 2 + (p.y - y) ** 2;
+  for (const p of players) {
+    const d = dist(p.x, p.y, x, y);
     if (d < bestD) {
       bestD = d;
       best = p;
     }
   }
-  return best;
+  return { player: best, dist: bestD };
 }
 
-export function moveToward(p, tx, ty, dt, speed) {
-  const dx = tx - p.x;
-  const dy = ty - p.y;
+// Steer a player toward a point at their top speed (AI players never
+// sprint: they save their legs, the human does not).
+export function moveToward(match, player, tx, ty, dt, speedScale = 1) {
+  const dx = tx - player.x;
+  const dy = ty - player.y;
   const d = Math.hypot(dx, dy);
-  if (d < 4) {
-    p.vx *= 0.8;
-    p.vy *= 0.8;
+  if (d < 2) {
+    player.vx = 0;
+    player.vy = 0;
     return;
   }
-  p.vx += (dx / d) * TUNING.accel * dt;
-  p.vy += (dy / d) * TUNING.accel * dt;
-  const sp = Math.hypot(p.vx, p.vy);
-  if (sp > speed) {
-    p.vx = (p.vx / sp) * speed;
-    p.vy = (p.vy / sp) * speed;
-  }
-  if (sp > 12) {
-    p.faceX = p.vx / sp;
-    p.faceY = p.vy / sp;
-  }
+  const top = TUNING.playerSpeed * staminaSpeedFactor(player) * speedScale;
+  const wantX = (dx / d) * top;
+  const wantY = (dy / d) * top;
+  player.vx += (wantX - player.vx) * Math.min(1, TUNING.accel * dt / top);
+  player.vy += (wantY - player.vy) * Math.min(1, TUNING.accel * dt / top);
+  player.x += player.vx * dt;
+  player.y += player.vy * dt;
 }
 
-function stepKeeper(state, p, dt) {
-  const b = state.ball;
-  const carrier = b.carrier;
-  // A keeper who somehow ends up with the ball at his feet punts it
-  // upfield at once instead of dribbling.
-  if (carrier === p) {
-    const mates = state.players.filter((q) => q.team === p.team && q.role !== 'GK');
-    const target = mates[Math.floor(Math.random() * mates.length)];
-    if (target) passBall(state, p, target);
-    state.ball.vz = 90;
+// Where the keeper should stand: on their line, tracking the ball's height
+// on the pitch, never straying far from the mouth.
+export function keeperHomeSpot(keeper, ball) {
+  const ownGoalX = keeper.team === 'home' ? PITCH.x + 16 : PITCH.x + PITCH.w - 16;
+  const t = Math.max(0, Math.min(1, (ball.y - PITCH.y) / PITCH.h));
+  const y = GOAL_TOP + 30 + t * (GOAL_BOTTOM - GOAL_TOP - 60);
+  return { x: ownGoalX, y };
+}
+
+// A shot is coming at the keeper's goal: predict where it crosses the line
+// and dive there, with a little error so a well-placed shot beats them.
+export function keeperDive(match, keeper) {
+  const ball = match.ball;
+  if (!ball.shot || ball.carrier) return;
+  const ownGoalX = keeper.team === 'home' ? PITCH.x : PITCH.x + PITCH.w;
+  const dir = keeper.team === 'home' ? -1 : 1; // ball must travel this way
+  if (Math.sign(ball.vx) !== dir || Math.abs(ball.vx) < 50) return;
+  const timeToLine = (ownGoalX - ball.x) / ball.vx;
+  if (timeToLine < 0 || timeToLine > 0.9) return;
+  const crossY = ball.y + ball.vy * timeToLine;
+  if (crossY < GOAL_TOP - 40 || crossY > GOAL_BOTTOM + 40) return;
+  const err = (Math.random() * 2 - 1) * TUNING.keeperDiveError;
+  keeper.dive = { x: ownGoalX, y: Math.max(GOAL_TOP, Math.min(GOAL_BOTTOM, crossY + err)), t: 0 };
+}
+
+// While diving, the keeper flies toward the dive point; on arrival they
+// can catch a low ball and punt it straight upfield.
+export function stepKeeperDive(match, keeper, dt) {
+  if (!keeper.dive) return;
+  const d = keeper.dive;
+  d.t += dt;
+  const dx = d.x - keeper.x;
+  const dy = d.y - keeper.y;
+  const distTo = Math.hypot(dx, dy);
+  const speed = 460;
+  if (distTo < 10 || d.t > 0.7) {
+    keeper.dive = null;
+    keeper.vx = 0;
+    keeper.vy = 0;
     return;
   }
-  const speed = TUNING.gkSpeed;
-  const gx = ownGoalX(p.team) + (p.team === 'home' ? 26 : -26);
-  const incoming =
-    !carrier &&
-    b.vx !== 0 &&
-    Math.sign(b.vx) === (p.team === 'home' ? -1 : 1) &&
-    Math.abs(b.x - gx) < 320;
-  if (incoming) {
-    // Dive to where the shot will cross the line, not where it is now.
-    // The keeper reads it imperfectly (±35px), so good shots beat him.
-    const tHit = Math.max(0, (gx - b.x) / b.vx);
-    const yHit = b.y + b.vy * tHit + (Math.random() - 0.5) * 70;
-    const ty = Math.max(CY - GOAL.mouth / 2 + 8, Math.min(CY + GOAL.mouth / 2 - 8, yHit));
-    moveToward(p, gx, ty, dt, TUNING.gkDiveSpeed);
-  } else {
-    const ty = Math.max(CY - GOAL.mouth / 2 + 10, Math.min(CY + GOAL.mouth / 2 - 10, b.y));
-    moveToward(p, gx, ty, dt, speed);
+  keeper.vx = (dx / distTo) * speed;
+  keeper.vy = (dy / distTo) * speed;
+  keeper.x += keeper.vx * dt;
+  keeper.y += keeper.vy * dt;
+  // Catch a low ball that reaches the diving keeper and punt it upfield.
+  const ball = match.ball;
+  if (!ball.carrier && ball.z < TUNING.keeperCatchZ && dist(ball.x, ball.y, keeper.x, keeper.y) < 24) {
+    ball.carrier = null;
+    ball.vx = (keeper.team === 'home' ? 1 : -1) * TUNING.keeperPuntSpeed;
+    ball.vy = (Math.random() - 0.5) * 160;
+    ball.vz = 120;
+    ball.shot = false;
+    ball.passTarget = null;
+    match.log.push(`Kiper ${keeper.team === 'home' ? 'Elang' : 'Banteng'} menangkap bola dan menendangnya jauh!`);
   }
 }
 
-function stepAwayCarrier(state, p, dt) {
-  const gx = goalX('away');
-  const dGoal = Math.hypot(gx - p.x, CY - p.y);
-  const nearestDef = nearestOutfield(state, 'home', p.x, p.y);
-  const defClose = nearestDef && Math.hypot(nearestDef.x - p.x, nearestDef.y - p.y) < 80;
-  if (dGoal < TUNING.aiShootRange && state.aiShootCd <= 0) {
-    shootBall(state, p);
-    state.aiShootCd = TUNING.aiShootCooldown;
-  } else if (state.aiPassCd <= 0 && (defClose || Math.random() < TUNING.aiPassChance)) {
-    const mates = state.players.filter((q) => q.team === 'away' && q !== p && q.role !== 'GK');
-    const target = mates[Math.floor(Math.random() * mates.length)];
-    if (target) passBall(state, p, target);
-    state.aiPassCd = 2.2;
-  } else {
-    moveToward(p, gx, CY + (p.y - CY) * 0.4, dt, TUNING.maxSpeed * 0.92);
-  }
-}
+// The away side's brain, run once per frame while the match is in play.
+// The home side is the human's team: its outfield players hold formation
+// and only chase loose balls, so the human always has a team to command.
+export function stepAI(match, dt) {
+  const ball = match.ball;
+  const away = match.players.filter((p) => p.team === 'away');
+  const home = match.players.filter((p) => p.team === 'home');
 
-export function stepAI(state, dt) {
-  const b = state.ball;
-  const carrier = b.carrier;
-  state.aiShootCd -= dt;
-  state.aiPassCd -= dt;
-
-  for (const p of state.players) {
-    if (p.controlled) continue;
-    const speed = p.role === 'GK' ? TUNING.gkSpeed : TUNING.maxSpeed * 0.92;
-
+  for (const p of away) {
     if (p.role === 'GK') {
-      stepKeeper(state, p, dt);
+      if (p.dive) {
+        stepKeeperDive(match, p, dt);
+      } else {
+        keeperDive(match, p);
+        const spot = keeperHomeSpot(p, ball);
+        moveToward(match, p, spot.x, spot.y, dt, 0.9);
+      }
       continue;
     }
-
-    if (carrier && carrier.team === p.team) {
-      if (carrier === p) {
-        // Away carrier drives at goal; the home carrier is the human's.
-        if (p.team === 'away') stepAwayCarrier(state, p, dt);
+    if (ball.carrier === p) {
+      stepAwayCarrier(match, p, dt);
+      continue;
+    }
+    if (ball.carrier && ball.carrier.team === 'away') {
+      // A team-mate has it: spread out to offer a passing lane.
+      const spot = { x: p.homeX + (ball.x - PITCH_CX) * 0.25, y: p.homeY + (ball.y - PITCH_CY) * 0.25 };
+      moveToward(match, p, spot.x, spot.y, dt, 0.85);
+      continue;
+    }
+    if (ball.carrier && ball.carrier.team === 'home') {
+      // Press: the nearest away outfield player hunts the carrier, the
+      // rest hold a formation shifted toward the ball.
+      const presser = nearest(away.filter((q) => q.role !== 'GK'), ball.x, ball.y).player;
+      if (p === presser && dist(p.x, p.y, ball.x, ball.y) < TUNING.aiPressRange + 120) {
+        moveToward(match, p, ball.x, ball.y, dt, 1.05);
       } else {
-        // Support: spread out ahead of the ball.
-        const spot = formationSpot(p, b.x, b.y);
-        const ahead = p.team === 'home' ? 90 : -90;
-        moveToward(p, spot.x + ahead * 0.4, spot.y, dt, speed * 0.85);
+        const spot = { x: p.homeX + (ball.x - PITCH_CX) * 0.3, y: p.homeY + (ball.y - PITCH_CY) * 0.3 };
+        moveToward(match, p, spot.x, spot.y, dt, 0.9);
       }
-    } else if (carrier) {
-      // Defending: the nearest presses the carrier, the rest cover.
-      const presser = nearestOutfield(state, p.team, carrier.x, carrier.y);
-      if (p === presser) moveToward(p, carrier.x, carrier.y, dt, speed);
-      else {
-        const spot = formationSpot(p, b.x, b.y);
-        moveToward(p, spot.x, spot.y, dt, speed * 0.8);
-      }
+      continue;
+    }
+    // Loose ball: the nearest away player goes and gets it.
+    const chaser = nearest(away.filter((q) => q.role !== 'GK'), ball.x, ball.y).player;
+    if (p === chaser) {
+      moveToward(match, p, ball.x, ball.y, dt, 1.05);
     } else {
-      // Loose ball: the nearest chases, the rest hold shape.
-      const chaser = nearestOutfield(state, p.team, b.x, b.y);
-      if (p === chaser) moveToward(p, b.x, b.y, dt, speed);
-      else {
-        const spot = formationSpot(p, b.x, b.y);
-        moveToward(p, spot.x, spot.y, dt, speed * 0.8);
-      }
+      moveToward(match, p, p.homeX, p.homeY, dt, 0.85);
     }
   }
+
+  // Home outfield players (not controlled by the human) hold their shape,
+  // shifting gently toward the ball, and chase a loose ball if nearest.
+  for (const p of home) {
+    if (p.role === 'GK') {
+      if (p.dive) {
+        stepKeeperDive(match, p, dt);
+      } else {
+        keeperDive(match, p);
+        const spot = keeperHomeSpot(p, ball);
+        moveToward(match, p, spot.x, spot.y, dt, 0.9);
+      }
+      continue;
+    }
+    if (p.controlled) continue; // the human drives this one
+    if (ball.carrier === p) continue; // the carrier is driven by the human
+    if (!ball.carrier) {
+      const chaser = nearest(home.filter((q) => q.role !== 'GK' && !q.controlled), ball.x, ball.y).player;
+      if (p === chaser) {
+        moveToward(match, p, ball.x, ball.y, dt, 1.0);
+        continue;
+      }
+    }
+    const spot = { x: p.homeX + (ball.x - PITCH_CX) * 0.22, y: p.homeY + (ball.y - PITCH_CY) * 0.22 };
+    moveToward(match, p, spot.x, spot.y, dt, 0.85);
+  }
+}
+
+// The away carrier's decisions: dribble toward the goal, shoot when in
+// range, pass when a defender closes in or on a whim.
+export function stepAwayCarrier(match, carrier, dt) {
+  carrier.shootCd = Math.max(0, carrier.shootCd - dt);
+  const ball = match.ball;
+  const targetX = PITCH.x; // away attacks the left goal
+  const goalDist = dist(carrier.x, carrier.y, targetX, PITCH_CY);
+  const nearestDef = nearest(
+    match.players.filter((p) => p.team === 'home' && p.role !== 'GK'),
+    carrier.x,
+    carrier.y,
+  );
+  const pressured = nearestDef.dist < TUNING.aiPassWhenClose;
+
+  if (pressured || Math.random() < dt * 0.12) {
+    // Pass to a team-mate further up the pitch.
+    const mates = match.players.filter((p) => p.team === 'away' && p !== carrier && p.role !== 'GK');
+    mates.sort((a, b) => a.x - b.x); // most advanced first (away attacks left)
+    const mate = mates[0];
+    if (mate && passToPoint(match, carrier, mate.x, mate.y, mate)) return;
+  }
+  if (goalDist < TUNING.shotRange && carrier.shootCd <= 0) {
+    const aim = aimAtFarCorner(carrier);
+    if (shootAt(match, carrier, aim.x, aim.y, TUNING.shootSpeed * 0.92)) {
+      carrier.shootCd = TUNING.shotCooldown;
+      return;
+    }
+  }
+  // Dribble at goal, veering away from the nearest defender.
+  let tx = targetX;
+  let ty = PITCH_CY + (carrier.y > PITCH_CY ? -60 : 60) * 0.4;
+  if (nearestDef.player) {
+    const dx = carrier.x - nearestDef.player.x;
+    const dy = carrier.y - nearestDef.player.y;
+    const d = Math.hypot(dx, dy) || 1;
+    tx += (dx / d) * 40;
+    ty += (dy / d) * 40;
+  }
+  moveToward(match, carrier, tx, ty, dt, 0.95);
 }
