@@ -1,48 +1,49 @@
-// Senja Cup — a best-soccer-game entry for make.fun (Node 22, stdlib only).
-// The game is this directory's game/ folder: plain static files a desktop
-// browser loads offline (game/index.html and its ES modules, no library and
-// no network request). This program hands it in: it copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json
-// with the vendored make.fun library.
-//
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Senja Cup — Kampung Football: the hand-in program. It copies game/ and
+// screenshots/ into the output directory and writes dossier.json with
+// buildDossier from the kit's vendored library. Standard library only, no
+// network, deterministic: running it twice writes the same bytes.
+import { buildDossier } from './vendor/makefun-game.ts';
+import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { buildDossier, DossierError } from './vendor/makefun-game.ts';
-import type { DossierCaps } from './vendor/makefun-game.ts';
+const ROOT = resolve(import.meta.dirname);
+const OUT = resolve(process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) {
-  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
-}
-
-// The scorer's own caps: only text_max_bytes shapes the bytes; the others
-// refuse an entry the scorer would refuse (more than 4 screenshots or one
-// over 256 KiB; more than 993 files in game/ or 48 MiB of game files in all).
-const caps: DossierCaps = {
+const DOSSIER_CAPS = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
   game_max_files: 993,
   game_max_bytes: 50331648,
-  game_path_max_bytes: 1000,
-};
+} as const;
 
-try {
-  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
-} catch (err) {
-  if (err instanceof DossierError) {
-    console.error(`main.ts: no dossier.json written: ${err.message}`);
-    process.exitCode = 1;
-  } else {
-    throw err;
+function fail(message: string): never {
+  console.error(`main.ts: ${message}`);
+  process.exit(1);
+}
+
+function copyTree(src: string, dst: string): void {
+  if (!existsSync(src)) fail(`missing ${src}`);
+  mkdirSync(dst, { recursive: true });
+  for (const name of readdirSync(src).sort()) {
+    const from = join(src, name);
+    const to = join(dst, name);
+    const st = statSync(from);
+    if (st.isDirectory()) copyTree(from, to);
+    else if (st.isFile()) cpSync(from, to);
+    else fail(`not a plain file or directory: ${from}`);
   }
 }
+
+function main(): void {
+  // Start from a clean output directory so stale files can never leak in.
+  rmSync(OUT, { recursive: true, force: true });
+  mkdirSync(OUT, { recursive: true });
+  copyTree(join(ROOT, 'game'), join(OUT, 'game'));
+  copyTree(join(ROOT, 'screenshots'), join(OUT, 'screenshots'));
+  const dossier = buildDossier(OUT, DOSSIER_CAPS);
+  writeFileSync(join(OUT, 'dossier.json'), dossier);
+  const entries = readdirSync(OUT);
+  console.log(`main.ts: wrote ${OUT} (${entries.join(', ')})`);
+}
+
+main();
